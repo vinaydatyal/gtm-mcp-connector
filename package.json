@@ -11,8 +11,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test/smoke.js",
-    "secret": "node -e \"console.log(require('crypto').randomBytes(32).toString('base64url'))\""
+    "test": "node test/smoke.js && node test/discovery.js",
+    "secret": "node -e \"console.log(require('crypto').randomBytes(32).toString('base64url'))\"",
+    "test:discovery": "node test/discovery.js"
   },
   "dependencies": {},
   "devDependencies": {}
