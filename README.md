@@ -70,6 +70,8 @@ Copy `.env.example` and fill it in. Generate the secret with `npm run secret`.
 | `GTM_ENABLE_DELETE` | no | Default `false`. Requires write |
 | `GTM_ACCOUNT_ID` | no | Narrow discovery to one Tag Manager account |
 | `GTM_DISCOVERY_TTL` | no | Seconds the account/container map is cached. Default 600 |
+| `GTM_MAX_REQUESTS_PER_100S` | no | Client-side pacing. Default 25, which is Google's per-project limit. Raise only if granted more quota; `0` disables pacing |
+| `GTM_QUOTA_BACKOFF_MS` | no | Wait before the single retry after a quota error. Default 5000 |
 | `LOG_LEVEL` | no | `debug` for first-connect troubleshooting |
 | `STATE_DIR` | no | Persists rotated-token state across restarts |
 
@@ -114,11 +116,33 @@ Tag Manager reports configuration, not behaviour. It cannot confirm a tag actual
 
 ---
 
+## Quota — read this before adding it to many client conversations
+
+The Tag Manager API is far tighter than Search Console or Analytics:
+
+- **25 requests per 100 seconds**, per *Cloud project* (Google states it as 0.25 QPS over a sliding 100-second window)
+- **10,000 requests per project per day**, resetting at midnight Pacific
+- Both are per project. Raising the per-user limit in the API Console does **not** lift the QPS cap
+- An exceeded quota comes back as **HTTP 403**, not 429 — indistinguishable from a permissions failure unless you read the message
+
+Two things in this server account for that:
+
+1. **It paces itself.** A sliding-window limiter holds requests to `GTM_MAX_REQUESTS_PER_100S` (default 25) and waits rather than firing into a 403. If the wait would exceed 20s it gives up with a message naming the quota, so a tool call never hangs indefinitely.
+2. **It names quota as quota.** A quota 403 is reported as a quota problem with the real limits, not as "the account has no access to that container". Without this the obvious next move is to go auditing container permissions that were never the problem.
+
+Budget roughly: `gtm_list_containers` 2 requests (then cached), `gtm_list_tags` 4, `gtm_audit` and `gtm_container_overview` 6–8. So about three audits per 100 seconds. That is fine for working through one client's container and too slow for sweeping twenty in a loop. If you want the latter, request more quota in the API Console (Edit Quotas) and raise `GTM_MAX_REQUESTS_PER_100S` to match.
+
+Because the quota is per Cloud project, this connector's requests do **not** compete with the Search Console, Analytics or Ads quotas even though it shares the project — those are separate APIs with separate limits.
+
+---
+
 ## Troubleshooting
 
 **`403 insufficient authentication scopes`** — the stored Google grant predates a scope the server now needs. This happens after turning on `GTM_ENABLE_WRITE`. Fix: Settings → Connectors → remove the connector entirely, wait a few seconds, add it again from the URL, and grant the new scopes. Disconnect-and-reconnect is not always enough; removing and re-adding forces a fresh fetch of the server's scope list.
 
-**`403` on a container that exists** — the Google account's Tag Manager permission on that container is probably View-only, or the container belongs to an account the login cannot see. `gtm_list_containers` shows what it can actually reach.
+**`403` on a container that exists** — two quite different causes, and the tool output says which. If it mentions quota, it is the 25-per-100-seconds limit: wait a minute. Otherwise the Google account's Tag Manager permission on that container is probably View-only, or the container belongs to an account the login cannot see. `gtm_list_containers` shows what it can actually reach.
+
+**"Held back locally to stay inside the Tag Manager API quota"** — the client-side limiter, not Google. Several tool calls landed inside the same 100-second window. Wait a minute, or ask for one thing at a time.
 
 **`400 Bad Request` on a write** — Tag Manager rejected the parameter shape. Read an existing item of the same type with `gtm_get_item` and copy its `parameter` array structure; GTM's format is strict and not guessable.
 
@@ -136,7 +160,7 @@ Tag Manager reports configuration, not behaviour. It cannot confirm a tag actual
 npm test
 ```
 
-Starts a stub that impersonates Google's OAuth endpoints and the Tag Manager API, runs the real server against it, and walks the whole lifecycle: discovery, registration, PKCE authorization, code replay rejection, email allowlist enforcement, every tool, container and workspace resolution including the ambiguous cases, each audit finding against a fixture container built to contain all of them, write-path trigger-name resolution, field preservation on update, capability gating, and that no publish tool exists. 101 checks, no network access needed.
+Starts a stub that impersonates Google's OAuth endpoints and the Tag Manager API, runs the real server against it, and walks the whole lifecycle: discovery, registration, PKCE authorization, code replay rejection, email allowlist enforcement, every tool, container and workspace resolution including the ambiguous cases, each audit finding against a fixture container built to contain all of them, write-path trigger-name resolution, field preservation on update, capability gating, and that no publish tool exists, plus that a quota 403 is reported as quota rather than as a permissions failure. 111 checks, no network access needed.
 
 ## Security notes
 

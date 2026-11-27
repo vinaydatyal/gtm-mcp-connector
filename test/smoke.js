@@ -14,6 +14,7 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { isQuotaError } from '../lib/google.js';
 
 const GOOGLE_PORT = 8795;
 const SERVER_PORT = 8794;
@@ -212,6 +213,8 @@ const WORKSPACES = [
 // ---------------------------------------------------------------------------
 
 let stubEmail = 'owner@example.com';
+/** When set, the tags route answers with Google's quota 403 shape. */
+let stubQuotaError = false;
 const apiCalls = [];
 const writes = [];
 
@@ -269,7 +272,21 @@ const googleStub = createServer(async (req, res) => {
     return json(200, { path: `${CONT}/workspaces/9`, workspaceId: '9', name: body.name });
   }
 
-  if (path === `${WS}/tags` && method === 'GET') return json(200, { tag: TAGS });
+  if (path === `${WS}/tags` && method === 'GET') {
+    if (stubQuotaError) {
+      // The shape Google actually returns when the Tag Manager quota is gone:
+      // 403, not 429.
+      return json(403, {
+        error: {
+          code: 403,
+          message: 'Quota exceeded for quota metric \'Queries\' of service \'tagmanager.googleapis.com\'.',
+          status: 'PERMISSION_DENIED',
+          errors: [{ reason: 'rateLimitExceeded', message: 'Quota exceeded.' }],
+        },
+      });
+    }
+    return json(200, { tag: TAGS });
+  }
   if (path === `${WS}/triggers` && method === 'GET') return json(200, { trigger: TRIGGERS });
   if (path === `${WS}/variables` && method === 'GET') return json(200, { variable: VARIABLES });
   if (path === `${WS}/built_in_variables`) return json(200, { builtInVariable: BUILT_INS });
@@ -362,6 +379,10 @@ async function startServer() {
       GTM_ENABLE_VERSIONS: 'false',
       GTM_ENABLE_DELETE: 'false',
       GTM_DISCOVERY_TTL: '600',
+      // Pacing off and a near-instant backoff: the stub has no quota, and the
+      // real 25-per-100s limit would make this suite take many minutes.
+      GTM_MAX_REQUESTS_PER_100S: '0',
+      GTM_QUOTA_BACKOFF_MS: '10',
       STATE_DIR: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -770,6 +791,30 @@ async function run() {
     const unknown = await tool(token, 'gtm_publish', { container: 'GTM-AAA1111' });
     check('there is no publish tool at all', unknown.isError && /Unknown tool/.test(unknown.text));
     check('publish is absent from tools/list', !toolNames.some((n) => /publish/i.test(n)));
+  }
+
+  // -- Quota -----------------------------------------------------------------
+  section('Quota handling');
+  {
+    check('classifies a quota 403 as quota', isQuotaError(403, { error: { message: "Quota exceeded for quota metric 'Queries'", errors: [{ reason: 'rateLimitExceeded' }] } }));
+    check('classifies a plain permission 403 as not quota', !isQuotaError(403, { error: { message: 'User does not have sufficient permissions for this container.' } }));
+    check('classifies a scope 403 as not quota', !isQuotaError(403, { error: { message: 'Request had insufficient authentication scopes.' } }));
+    check('treats 429 with a rate-limit body as quota', isQuotaError(429, { error: { message: 'Too many requests, rate limit exceeded' } }));
+    check('does not treat a 404 as quota', !isQuotaError(404, { error: { message: 'quota' } }));
+
+    stubQuotaError = true;
+    const r = await tool(token, 'gtm_list_tags', { container: 'GTM-AAA1111' });
+    stubQuotaError = false;
+    check('a quota 403 is reported as quota, not permissions', r.isError && /quota, not a permissions problem/i.test(r.text), r.text?.slice(0, 180));
+    check('the quota message states the real limit', /25 requests per 100 seconds/.test(r.text || ''));
+    check('the quota message does not blame container access', !/does not have access to that container/i.test(r.text || ''));
+
+    // The server retries a quota error once before giving up.
+    const tagCalls = apiCalls.filter((c) => c === `GET ${WS}/tags`).length;
+    check('a quota error is retried once before failing', tagCalls >= 2, String(tagCalls));
+
+    const after = await tool(token, 'gtm_list_tags', { container: 'GTM-AAA1111' });
+    check('recovers normally once quota is back', after.data?.totalTagsInWorkspace === 6);
   }
 
   // -- Caching ---------------------------------------------------------------
